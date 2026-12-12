@@ -1,0 +1,57 @@
+<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Vivera Growth Admin</title>
+<style>
+*{box-sizing:border-box}body{margin:0;font:15px Inter,system-ui,sans-serif;background:#F7F9F5;color:#0B3D2E;display:flex;min-height:100vh}
+nav{width:240px;background:#0B3D2E;color:#fff;padding:20px 14px;flex-shrink:0}nav h1{font-size:18px;margin:0 8px 18px}nav h1 b{color:#D4AF37}
+nav h4{margin:18px 8px 6px;font-size:11px;letter-spacing:.12em;text-transform:uppercase;color:#D4AF37}
+nav button{display:block;width:100%;text-align:left;background:none;border:0;color:#fff;padding:9px 12px;border-radius:10px;cursor:pointer;font:inherit}
+nav button:hover{background:rgba(255,255,255,.1)}nav button.on{background:#D4AF37;color:#0B3D2E;font-weight:600}
+main{flex:1;padding:24px;max-width:960px}h2{margin:0 0 16px}.card{background:#fff;border:1px solid #e3eae5;border-radius:16px;padding:16px;margin-bottom:12px}
+.card.unread{border-left:5px solid #D4AF37}.row{display:flex;gap:10px;align-items:center;justify-content:space-between;flex-wrap:wrap}
+.btn{background:#0B3D2E;color:#fff;border:0;border-radius:99px;padding:8px 16px;cursor:pointer;font:inherit;text-decoration:none;display:inline-block}.gold{background:#D4AF37;color:#0B3D2E}.ghost{background:#fff;color:#0B3D2E;border:1px solid #0B3D2E}
+label{display:block;font-weight:600;font-size:13px;margin-top:10px}input,textarea,select{width:100%;padding:10px 12px;border:1px solid #d5dfd8;border-radius:10px;margin-top:4px;font:inherit}
+textarea{min-height:90px}small{color:#5b7a6c}img.pv{height:70px;border-radius:10px;margin-top:6px;display:block}.stats{display:grid;grid-template-columns:repeat(auto-fit,minmax(150px,1fr));gap:12px}
+.stats b{display:block;font-size:28px}@media(max-width:760px){body{flex-direction:column}nav{width:auto}}
+</style></head><body>
+<nav id="nav"></nav><main id="m"></main>
+<script>
+const $=s=>document.querySelector(s);let tok=sessionStorage.getItem('tok')||'',cur='overview';
+const esc=s=>String(s??'').replace(/[&<>"]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
+const CATS=['SEO and GEO','Websites','Analytics','Strategy'],PC=['Marketing','Creative','Development'];
+const R={
+ posts:{t:'Blog posts',label:r=>r.title,sub:r=>(r.published?'Published':'Draft')+' · '+r.category,f:[['title','Title'],['category','Category','select',CATS],['excerpt','Short excerpt'],['body','Article (blank line between paragraphs, ## for headings)','area',14],['cover','Cover photo','image'],['read_time','Read time (e.g. 4 min)'],['published_at','Publish date','date'],['published','Published','bool']]},
+ events:{t:'Events',label:r=>r.title,sub:r=>new Date(r.starts_at).toLocaleString('en-GB',{timeZone:'Africa/Nairobi'}),f:[['title','Event name'],['starts_at','Date and time (Nairobi)','date'],['location','Location or link'],['description','Description','area',5],['link','Sign-up link'],['cover','Event photo','image'],['published','Published','bool']]},
+ projects:{t:'Projects',label:r=>r.title,sub:r=>r.category,f:[['title','Project name'],['category','Category','select',PC],['summary','Summary','area',4],['tags','Tools used (comma separated)'],['details','What it includes (one point per line)','area',6],['link','Link (GitHub or live site)'],['cover','Cover photo','image'],['sort','Order (0 first)','num'],['published','Published','bool']]},
+ team:{t:'Team',label:r=>r.name,sub:r=>r.role,f:[['name','Name'],['role','Role'],['bio','Biography (blank line between paragraphs)','area',8],['photo','Photo','image'],['linkedin','LinkedIn link'],['sort','Order (0 first)','num']]}
+};
+const SET=[['email','Email'],['phone','Phone (display)'],['whatsapp','WhatsApp number, digits only (254...)'],['hours','Business hours'],['location','Location'],['instagram','Instagram link'],['facebook','Facebook link'],['linkedin','LinkedIn link'],['tiktok','TikTok link']];
+const NAV=[['Home',[['overview','Overview']]],['About page',[['team','Team and photos']]],['Portfolio page',[['projects','Projects']]],['Blog page',[['posts','Blog posts'],['events','Events']]],['Contact page',[['messages','Messages'],['settings','Contact details and socials']]],['Newsletter',[['subscribers','Subscribers']]]];
+$('#nav').innerHTML='<h1>Vivera <b>Admin</b></h1>'+NAV.map(g=>`<h4>${g[0]}</h4>`+g[1].map(i=>`<button data-p="${i[0]}">${i[1]}</button>`).join('')).join('')+'<h4>Account</h4><button data-p="out">Log out</button>';
+async function api(p,o={}){const h={Authorization:'Bearer '+tok};if(!(o.body instanceof FormData))h['Content-Type']='application/json';const r=await fetch('/api/admin/'+p,{...o,headers:h});if(r.status==401){tok='';sessionStorage.removeItem('tok');login();throw 0}return r.json()}
+function login(){$('#m').innerHTML='<div class="card" style="max-width:380px"><h2>Log in</h2><label>Admin token<input id="t" type="password"></label><br><button class="btn" id="go">Enter</button></div>';$('#go').onclick=()=>{tok=$('#t').value.trim();sessionStorage.setItem('tok',tok);show()}}
+const toIn=iso=>iso?new Date(iso).toLocaleString('sv-SE',{timeZone:'Africa/Nairobi'}).replace(' ','T').slice(0,16):'';
+function field(f,v){const [k,l,t,x]=f;v=v??'';let i;
+ if(t=='area')i=`<textarea name="${k}" rows="${x}">${esc(v)}</textarea>`;
+ else if(t=='select')i=`<select name="${k}">${x.map(o=>`<option ${o==v?'selected':''}>${o}</option>`).join('')}</select>`;
+ else if(t=='bool')return `<label><input type="checkbox" name="${k}" ${v===''||v?'checked':''} style="width:auto"> ${l}</label>`;
+ else if(t=='image')i=`<input name="${k}" value="${esc(v)}" placeholder="Paste a link or upload below"><input type="file" accept="image/*" data-up="${k}">${v?`<img class="pv" src="${esc(v)}" alt="">`:''}`;
+ else if(t=='date')i=`<input type="datetime-local" name="${k}" value="${toIn(v)}">`;
+ else i=`<input name="${k}" ${t=='num'?'type="number"':''} value="${esc(v)}">`;
+ return `<label>${l}${i}</label>`}
+async function show(){if(!tok)return login();document.querySelectorAll('nav button').forEach(b=>b.classList.toggle('on',b.dataset.p==cur));const m=$('#m');
+ if(cur=='overview'){const o=await api('overview');m.innerHTML=`<h2>Overview</h2><div class="stats">${[['Unread messages',o.unread],['All messages',o.messages],['Subscribers',o.subscribers],['Blog posts',o.posts],['Projects',o.projects],['Events',o.events],['Team members',o.team]].map(s=>`<div class="card"><small>${s[0]}</small><b>${s[1]}</b></div>`).join('')}</div><div class="card"><b>Where things are</b><p>Each website page has its own section on the left. Add photos inside Team, Projects, Blog posts and Events. Edit your email, phone and social links under Contact page.</p></div>`;return}
+ if(cur=='messages'){const d=await api('messages');m.innerHTML='<h2>Messages</h2>'+(d.map(x=>`<div class="card ${x.is_read?'':'unread'}"><div class="row"><b>${esc(x.name)}</b><small>${new Date(x.created_at).toLocaleString('en-GB',{timeZone:'Africa/Nairobi'})}</small></div><small>${esc(x.email)} · ${esc(x.phone)} · ${esc(x.service)}</small><p>${esc(x.message)}</p><button class="btn ghost" data-a="read" data-i="${x.id}" data-v="${!x.is_read}">${x.is_read?'Mark unread':'Mark read'}</button> <a class="btn gold" href="mailto:${esc(x.email)}">Reply</a> <button class="btn ghost" data-a="del" data-i="${x.id}">Delete</button></div>`).join('')||'<p>No messages yet.</p>');return}
+ if(cur=='subscribers'){const d=await api('subscribers');m.innerHTML=`<h2>Subscribers (${d.length})</h2>`+d.map(s=>`<div class="card row"><span>${esc(s.email)}</span><button class="btn ghost" data-a="del" data-i="${s.id}">Remove</button></div>`).join('');return}
+ if(cur=='settings'){const d=await api('settings');m.innerHTML=`<h2>Contact details and socials</h2><form id="sf" class="card">${SET.map(s=>field([s[0],s[1]],d[s[0]])).join('')}<br><button class="btn gold">Save</button> <span id="ok"></span></form>`;return}
+ const c=R[cur],d=await api(cur);m.innerHTML=`<div class="row"><h2>${c.t}</h2><button class="btn gold" data-a="new">+ Add new</button></div><div id="ed"></div>`+d.map(r=>`<div class="card row"><span><b>${esc(c.label(r))}</b><br><small>${esc(c.sub(r))}</small></span><span><button class="btn ghost" data-a="edit" data-i="${r.id}">Edit</button> <button class="btn ghost" data-a="del" data-i="${r.id}">Delete</button></span></div>`).join('');window.rows=d}
+function form(r){const c=R[cur];$('#ed').innerHTML=`<form id="rf" class="card" data-id="${r?r.id:''}"><h3>${r?'Edit':'Add'} ${c.t.toLowerCase()}</h3>${c.f.map(f=>field(f,r?r[f[0]]:'')).join('')}<br><button class="btn gold">Save</button> <button type="button" class="btn ghost" data-a="cancel">Cancel</button> <span id="ok"></span></form>`;$('#ed').scrollIntoView()}
+function collect(f){const o={};f.querySelectorAll('[name]').forEach(e=>{let v=e.type=='checkbox'?e.checked:e.value;if(e.type=='datetime-local')v=v?v+':00+03:00':'';o[e.name]=v});return o}
+document.addEventListener('click',async e=>{const t=e.target,p=t.dataset.p;if(p){if(p=='out'){sessionStorage.removeItem('tok');tok='';return login()}cur=p;return show()}
+ const a=t.dataset.a,i=t.dataset.i;if(!a)return;if(a=='new')return form();if(a=='cancel')return $('#ed').innerHTML='';if(a=='edit')return form(window.rows.find(r=>r.id==i));
+ if(a=='read')await api('messages/'+i,{method:'PATCH',body:JSON.stringify({is_read:t.dataset.v=='true'})});
+ if(a=='del'){if(!confirm('Delete this?'))return;await api((cur=='messages'||cur=='subscribers'?cur:cur)+'/'+i,{method:'DELETE'})}show()});
+document.addEventListener('change',async e=>{const k=e.target.dataset.up;if(!k)return;const fd=new FormData();fd.append('file',e.target.files[0]);const ok=$('#ok');if(ok)ok.textContent='Uploading…';const r=await api('upload',{method:'POST',body:fd});if(r.ok){e.target.form.elements[k].value=r.url;if(ok)ok.textContent='Photo uploaded. Press Save.'}else if(ok)ok.textContent=r.error});
+document.addEventListener('submit',async e=>{e.preventDefault();const f=e.target,ok=$('#ok'),o=collect(f);
+ const r=f.id=='sf'?await api('settings',{method:'PUT',body:JSON.stringify(o)}):await api(cur+(f.dataset.id?'/'+f.dataset.id:''),{method:f.dataset.id?'PUT':'POST',body:JSON.stringify(o)});
+ if(r.ok){ok.textContent='Saved ✓';if(f.id=='rf')setTimeout(show,500)}else ok.textContent=r.error||'Could not save'});
+show();
+</script></body></html>
