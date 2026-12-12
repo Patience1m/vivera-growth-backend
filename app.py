@@ -3,7 +3,6 @@ import os, re, hmac, smtplib, threading, uuid
 from datetime import datetime, timezone
 from email.message import EmailMessage
 from functools import wraps
-
 from dotenv import load_dotenv
 from flask import Flask, abort, jsonify, render_template, request, send_from_directory
 from flask_cors import CORS
@@ -53,11 +52,15 @@ class Message(Base):
     message = db.Column(db.Text, nullable=False)
     is_read = db.Column(db.Boolean, default=False)
     created_at = db.Column(db.DateTime(timezone=True), default=now)
+    reply = db.Column(db.Text)  # the last reply you sent from the dashboard
+    replied_at = db.Column(db.DateTime(timezone=True))
 
 
 class Subscriber(Base):
     email = db.Column(db.String(200), unique=True, nullable=False)
     created_at = db.Column(db.DateTime(timezone=True), default=now)
+    status = db.Column(db.String(20), default="Subscriber")  # Subscriber / Lead / Customer
+    notes = db.Column(db.Text)
 
 
 class Post(Base):
@@ -104,13 +107,33 @@ class Event(Base):
     published = db.Column(db.Boolean, default=True)
 
 
+class Service(Base):
+    title = db.Column(db.String(120), nullable=False)
+    category = db.Column(db.String(60), nullable=False)  # which group on the Services page
+    icon = db.Column(db.String(40), default="star")  # a Google Material Symbols icon name
+    summary = db.Column(db.String(300), nullable=False)  # short text on the card
+    description = db.Column(db.Text)  # pop-up: what the service does
+    why = db.Column(db.Text)  # pop-up: why your business needs it
+    includes = db.Column(db.Text)  # pop-up: one bullet per line
+    sort = db.Column(db.Integer, default=0)
+    published = db.Column(db.Boolean, default=True)
+
+
+class Social(Base):
+    name = db.Column(db.String(60), nullable=False)  # Instagram, YouTube ...
+    url = db.Column(db.String(500), nullable=False)
+    sort = db.Column(db.Integer, default=0)
+
+
 class Setting(db.Model):
     k = db.Column(db.String(60), primary_key=True)
     v = db.Column(db.Text)
 
 
-RES = {"posts": Post, "projects": Project, "team": Team, "events": Event}
-SETTING_KEYS = ["email", "phone", "whatsapp", "hours", "location", "instagram", "facebook", "linkedin", "tiktok"]
+RES = {"posts": Post, "projects": Project, "team": Team, "events": Event, "services": Service, "socials": Social}
+SETTING_KEYS = ["email", "phone", "whatsapp", "hours", "location"]
+OLD_SOCIAL_KEYS = [("instagram", "Instagram"), ("facebook", "Facebook"), ("linkedin", "LinkedIn"), ("tiktok", "TikTok")]
+STATUSES = ["Subscriber", "Lead", "Customer"]
 DATE_FIELDS = {"published_at", "starts_at"}
 
 
@@ -142,6 +165,12 @@ def fill(obj, data):
         setattr(obj, c.name, v)
 
 
+def tidy(res, o):
+    """Small clean-ups after saving: make sure social links start with https://."""
+    if res == "socials" and o.url and not re.match(r"^https?://", o.url, re.I):
+        o.url = "https://" + o.url.lstrip("/")
+
+
 def notify(subject, body):
     host, user, pwd = os.getenv("SMTP_HOST"), os.getenv("SMTP_USER"), os.getenv("SMTP_PASSWORD")
     if not (host and user and pwd):
@@ -158,6 +187,39 @@ def notify(subject, body):
             app.logger.warning("Email alert failed: %s", exc)
 
     threading.Thread(target=run, daemon=True).start()
+
+
+def smtp_ready():
+    return all(os.getenv(k) for k in ("SMTP_HOST", "SMTP_USER", "SMTP_PASSWORD"))
+
+
+def send_mail(recipients, subject, body):
+    """Send one email to each recipient over one connection. Returns the addresses that failed."""
+    host, user, pwd = os.getenv("SMTP_HOST"), os.getenv("SMTP_USER"), os.getenv("SMTP_PASSWORD")
+    subject = " ".join((subject or "").split())[:200] or "Message from Vivera Growth"
+    failed = []
+    with smtplib.SMTP(host, int(os.getenv("SMTP_PORT", "587")), timeout=20) as s:
+        s.starttls(); s.login(user, pwd)
+        for to in recipients:
+            try:
+                msg = EmailMessage()
+                msg["Subject"], msg["From"], msg["To"] = subject, f"Vivera Growth <{user}>", to
+                msg.set_content(body)
+                s.send_message(msg)
+            except Exception as exc:
+                app.logger.warning("Could not email %s: %s", to, exc)
+                failed.append(to)
+    return failed
+
+
+def mail_error(exc):
+    if isinstance(exc, smtplib.SMTPAuthenticationError):
+        return "Gmail refused the login. Check SMTP_USER, and use a Gmail App Password (not your normal password) in SMTP_PASSWORD."
+    return f"Could not send the email: {exc}"
+
+
+NO_SMTP = ("Sending from the dashboard is not set up yet. Use Open in Gmail instead, "
+           "or put a Gmail App Password in SMTP_PASSWORD in your .env file and restart.")
 
 
 def admin_required(fn):
@@ -231,9 +293,19 @@ def events():
     return jsonify([e.to_dict() for e in Event.query.filter_by(published=True).order_by(Event.starts_at)])
 
 
+@app.get("/api/services")
+def services():
+    return jsonify([s.to_dict() for s in Service.query.filter_by(published=True).order_by(Service.sort, Service.id)])
+
+
+@app.get("/api/socials")
+def socials():
+    return jsonify([s.to_dict() for s in Social.query.order_by(Social.sort, Social.id)])
+
+
 @app.get("/api/settings")
 def settings():
-    return jsonify({s.k: s.v for s in Setting.query.all()})
+    return jsonify({s.k: s.v for s in Setting.query.all() if s.k in SETTING_KEYS})
 
 
 @app.get("/uploads/<path:name>")
@@ -252,7 +324,7 @@ def admin_page():
 def overview():
     return jsonify(messages=Message.query.count(), unread=Message.query.filter_by(is_read=False).count(),
                    subscribers=Subscriber.query.count(), posts=Post.query.count(), projects=Project.query.count(),
-                   team=Team.query.count(), events=Event.query.count())
+                   team=Team.query.count(), events=Event.query.count(), services=Service.query.count())
 
 
 @app.get("/api/admin/messages")
@@ -277,10 +349,89 @@ def a_msg_del(i):
     return jsonify(ok=True)
 
 
+@app.post("/api/admin/messages/<int:i>/reply")
+@admin_required
+def a_msg_reply(i):
+    m = db.get_or_404(Message, i)
+    d = request.get_json(silent=True) or {}
+    subject, body = clean(d.get("subject"), 200), str(d.get("body") or "").strip()[:8000]
+    if not body:
+        return jsonify(ok=False, error="Write your reply first."), 400
+    if not smtp_ready():
+        return jsonify(ok=False, error=NO_SMTP), 503
+    try:
+        if send_mail([m.email], subject or "Re: your enquiry", body):
+            return jsonify(ok=False, error="The email address was refused: " + m.email), 502
+    except Exception as exc:
+        return jsonify(ok=False, error=mail_error(exc)), 502
+    m.reply, m.replied_at, m.is_read = body, now(), True
+    db.session.commit()
+    return jsonify(ok=True, message="Reply sent ✓")
+
+
 @app.get("/api/admin/subscribers")
 @admin_required
 def a_subs():
     return jsonify([s.to_dict() for s in Subscriber.query.order_by(Subscriber.created_at.desc())])
+
+
+@app.patch("/api/admin/subscribers/<int:i>")
+@admin_required
+def a_sub_edit(i):
+    s = db.get_or_404(Subscriber, i)
+    d = request.get_json(silent=True) or {}
+    if "status" in d and d["status"] in STATUSES:
+        s.status = d["status"]
+    if "notes" in d:
+        s.notes = clean(d["notes"], 2000)
+    db.session.commit()
+    return jsonify(ok=True)
+
+
+@app.post("/api/admin/subscribers/<int:i>/email")
+@admin_required
+def a_sub_email(i):
+    s = db.get_or_404(Subscriber, i)
+    d = request.get_json(silent=True) or {}
+    subject, body = clean(d.get("subject"), 200), str(d.get("body") or "").strip()[:8000]
+    if not body:
+        return jsonify(ok=False, error="Write your message first."), 400
+    if not smtp_ready():
+        return jsonify(ok=False, error=NO_SMTP), 503
+    try:
+        if send_mail([s.email], subject, body):
+            return jsonify(ok=False, error="The email address was refused: " + s.email), 502
+    except Exception as exc:
+        return jsonify(ok=False, error=mail_error(exc)), 502
+    return jsonify(ok=True, message="Email sent ✓")
+
+
+@app.post("/api/admin/subscribers/email-all")
+@admin_required
+def a_sub_email_all():
+    d = request.get_json(silent=True) or {}
+    subject, body = clean(d.get("subject"), 200), str(d.get("body") or "").strip()[:8000]
+    if not subject or not body:
+        return jsonify(ok=False, error="Add a subject and a message first."), 400
+    if not smtp_ready():
+        return jsonify(ok=False, error=NO_SMTP), 503
+    q = Subscriber.query
+    if d.get("status") in STATUSES:
+        q = q.filter_by(status=d["status"])
+    emails = [s.email for s in q.order_by(Subscriber.id).limit(400)]
+    if not emails:
+        return jsonify(ok=False, error="There is nobody to send to."), 400
+    footer = "\n\n--\nYou are receiving this because you subscribed on our website. To stop, reply with the word unsubscribe."
+
+    def run():
+        try:
+            bad = send_mail(emails, subject, body + footer)
+            app.logger.info("Newsletter sent to %d, failed %d", len(emails) - len(bad), len(bad))
+        except Exception as exc:
+            app.logger.warning("Newsletter failed: %s", exc)
+
+    threading.Thread(target=run, daemon=True).start()
+    return jsonify(ok=True, message=f"Sending to {len(emails)} people now. This can take a minute.")
 
 
 @app.delete("/api/admin/subscribers/<int:i>")
@@ -349,7 +500,12 @@ def a_create(res):
         o.slug = slugify(d["title"])
         if Post.query.filter_by(slug=o.slug).first():
             o.slug += "-" + datetime.now().strftime("%H%M%S")
+    if res == "services" and not (clean(d.get("title"), 2) and clean(d.get("summary"), 2)):
+        return jsonify(ok=False, error="A service needs a name and a short summary."), 400
+    if res == "socials" and not (clean(d.get("name"), 2) and clean(d.get("url"), 4)):
+        return jsonify(ok=False, error="Add the platform name and the link."), 400
     fill(o, d)
+    tidy(res, o)
     db.session.add(o); db.session.commit()
     return jsonify(ok=True, id=o.id), 201
 
@@ -359,6 +515,7 @@ def a_create(res):
 def a_update(res, i):
     o = db.get_or_404(RES.get(res) or abort(404), i)
     fill(o, request.get_json(silent=True) or {})
+    tidy(res, o)
     db.session.commit()
     return jsonify(ok=True)
 
@@ -370,8 +527,237 @@ def a_delete(res, i):
     return jsonify(ok=True)
 
 
+SERVICES_SEED = [
+ {
+  "title": "Email marketing",
+  "category": "Digital Marketing",
+  "icon": "mail",
+  "summary": "Lifecycle flows and campaigns that turn first-time buyers into repeat customers.",
+  "description": "We plan, write and send the emails your customers actually open: a welcome series for new subscribers, regular newsletters, and automated follow-ups after a purchase or enquiry.\n\nEvery send is tracked, so we can see which subject lines, offers and timings bring people back.",
+  "why": "Email is a channel you own. Nobody can change an algorithm between you and your customer list.\n\nIt is also one of the most affordable ways to turn a one-time buyer into a repeat customer, because you are writing to people who already know you.",
+  "includes": [
+   "Welcome and follow-up email flows",
+   "Monthly or weekly campaigns",
+   "List segmentation and clean-up",
+   "Monthly open, click and sales report"
+  ]
+ },
+ {
+  "title": "SEO",
+  "category": "Digital Marketing",
+  "icon": "search",
+  "summary": "Technical health, content and local visibility built to rank.",
+  "description": "We fix the technical issues that stop search engines from reading your site, improve your pages and content around the words your customers search for, and build local visibility, including your Google Business Profile.\n\nWork happens in monthly cycles, with a clear list of what changed.",
+  "why": "When someone searches for what you sell, the businesses that appear first get the visit. SEO puts you in that spot without paying for every click.\n\nIt builds over time: the work done this month keeps bringing visitors in the months after.",
+  "includes": [
+   "Site and keyword audit",
+   "On-page and technical fixes",
+   "Content plan and new pages",
+   "Local search and Google Business Profile",
+   "Monthly ranking and traffic report"
+  ]
+ },
+ {
+  "title": "GEO",
+  "category": "Digital Marketing",
+  "icon": "auto_awesome",
+  "summary": "Make your brand easy for AI tools to understand, trust and mention.",
+  "description": "GEO (Generative Engine Optimisation) helps AI tools such as ChatGPT, Gemini and Google's AI answers understand your business and mention it when people ask for recommendations.\n\nWe make sure your business is described clearly and consistently on your website and in the places AI tools read from.",
+  "why": "More people now ask an AI assistant for a recommendation instead of scrolling through search results. If the AI does not know you, you are not in the answer.\n\nGood SEO helps, and GEO adds clear, consistent information about who you are, what you do and where you work.",
+  "includes": [
+   "Review of how AI tools describe your business today",
+   "Clear, consistent business descriptions",
+   "Structured content and schema markup",
+   "Monthly check of AI mentions"
+  ]
+ },
+ {
+  "title": "AEO",
+  "category": "Digital Marketing",
+  "icon": "quiz",
+  "summary": "Clear question-and-answer content that wins snippets and voice answers.",
+  "description": "AEO (Answer Engine Optimisation) structures your content so that a question gets a clear, direct answer from your page. That is what featured snippets, voice assistants and AI answers pick up.\n\nWe turn your customers' real questions into headings, short answers and FAQs.",
+  "why": "People search in questions: how much does it cost, how do I start, where can I find it. A page that answers in one or two clear sentences is more likely to be shown as the answer.\n\nIt also makes your site easier to read, which helps visitors decide to contact you.",
+  "includes": [
+   "Customer question research",
+   "FAQ and answer-first page rewrites",
+   "FAQ schema markup",
+   "Tracking of snippet and answer wins"
+  ]
+ },
+ {
+  "title": "Social media marketing",
+  "category": "Digital Marketing",
+  "icon": "share",
+  "summary": "Content calendars and short-form video that build steady demand.",
+  "description": "We plan your content calendar, create the posts and short videos, publish them and reply to comments, so your accounts stay active and on-brand.\n\nWe report on what people respond to, then do more of it.",
+  "why": "Customers check your social pages before they buy or message you. An active, consistent account builds trust, and steady content keeps your brand in front of people until they are ready to buy.",
+  "includes": [
+   "Monthly content calendar",
+   "Post and short-video creation",
+   "Publishing and community replies",
+   "Monthly performance report"
+  ]
+ },
+ {
+  "title": "Ads management",
+  "category": "Digital Marketing",
+  "icon": "ads_click",
+  "summary": "Google, Meta and TikTok campaigns with weekly creative testing.",
+  "description": "We set up and run paid campaigns on Google, Meta (Facebook and Instagram) and TikTok, write and test the ads, and adjust budgets every week toward what brings enquiries.\n\nAd spend is paid by you directly to the platform.",
+  "why": "Ads reach people right now, while SEO and social media build over time. They suit launches, offers and any moment you need enquiries quickly.\n\nWithout testing and tracking, ad budget is easily wasted. Weekly management keeps spend tied to results.",
+  "includes": [
+   "Campaign set-up and conversion tracking",
+   "Audience and keyword targeting",
+   "Weekly creative testing",
+   "Budget optimisation",
+   "Monthly spend and results report"
+  ]
+ },
+ {
+  "title": "Graphic design",
+  "category": "Creative and Design",
+  "icon": "brush",
+  "summary": "Social creatives, decks and print collateral.",
+  "description": "Social media graphics, presentation decks, flyers, brochures and other print and digital material, designed to match your brand.\n\nYou receive editable files so you can reuse them.",
+  "why": "People judge a business in seconds by how it looks. Consistent, clean design makes you look established and makes your message easier to read.",
+  "includes": [
+   "Social media creatives",
+   "Decks, flyers and brochures",
+   "Print-ready and web-ready files",
+   "Source files you own"
+  ]
+ },
+ {
+  "title": "Branding",
+  "category": "Creative and Design",
+  "icon": "diamond",
+  "summary": "Logos, voice and brand guidelines built to scale.",
+  "description": "We create or refresh your logo, colours, fonts and tone of voice, and put them into a brand guide you can hand to any designer or printer.",
+  "why": "A clear brand makes you recognisable and consistent everywhere, from your website to your invoices. It helps customers remember you and choose you over similar competitors.",
+  "includes": [
+   "Logo and colour palette",
+   "Typography and tone of voice",
+   "Brand guidelines document",
+   "Logo files for print and web"
+  ]
+ },
+ {
+  "title": "UI design",
+  "category": "Creative and Design",
+  "icon": "devices",
+  "summary": "Clean web and mobile interfaces.",
+  "description": "We design the screens of your website or app: layout, navigation, buttons and forms, with attention to how people actually move through them.\n\nYou approve clickable designs before any code is written.",
+  "why": "A confusing screen loses customers before they reach the buy or contact button. Good interface design makes it easy to do what you want visitors to do, and avoids costly rebuilds later.",
+  "includes": [
+   "Page and screen layouts",
+   "Mobile and desktop versions",
+   "Clickable prototype",
+   "Design files ready for developers"
+  ]
+ },
+ {
+  "title": "Photo editing",
+  "category": "Creative and Design",
+  "icon": "photo_filter",
+  "summary": "Retouching, colour grading and product polish.",
+  "description": "Retouching, colour correction, background clean-up and consistent colour grading for product and brand photos.\n\nWe return web-ready images in the sizes you need.",
+  "why": "Customers cannot touch your product, so the photo does the selling. Clean, consistent photos look more professional and help people see exactly what they are buying.",
+  "includes": [
+   "Retouching and clean-up",
+   "Background removal",
+   "Colour correction and grading",
+   "Web-ready exports"
+  ]
+ },
+ {
+  "title": "Website design",
+  "category": "Development and Automation",
+  "icon": "web",
+  "summary": "Fast, conversion-ready websites.",
+  "description": "We design and build a fast, mobile-friendly website with clear pages, an easy way to contact you and the basics of SEO built in.\n\nWe also connect analytics so you can see who visits.",
+  "why": "Your website is where customers check you out, whether they came from Google, social media or a friend. Most of them visit on a phone, so a slow or confusing site loses enquiries.",
+  "includes": [
+   "Design and build of your pages",
+   "Mobile-first layout",
+   "Contact form and WhatsApp link",
+   "Basic SEO and Google Analytics set-up",
+   "Handover and training"
+  ]
+ },
+ {
+  "title": "Software development",
+  "category": "Development and Automation",
+  "icon": "terminal",
+  "summary": "Custom web apps, portals and integrations.",
+  "description": "Custom web applications, customer portals, dashboards and integrations built around how your business works, with a clear scope agreed before we start.",
+  "why": "When spreadsheets and manual steps slow you down, or off-the-shelf tools do not fit your process, custom software removes the workarounds and keeps your data in one place.",
+  "includes": [
+   "Requirements and scope",
+   "Web app or portal build",
+   "Database and admin dashboard",
+   "Integrations with tools you already use",
+   "Documentation and handover"
+  ]
+ },
+ {
+  "title": "AI automation",
+  "category": "Development and Automation",
+  "icon": "smart_toy",
+  "summary": "Lead qualification, enrichment and reporting workflows.",
+  "description": "We find the repetitive tasks, such as qualifying leads, answering common questions, enriching contacts and building reports, and automate them with AI-assisted workflows.\n\nA person stays in charge of the decisions that matter.",
+  "why": "Manual copy-pasting and follow-ups take hours your team could spend with customers. Automating them speeds up replies and reduces mistakes.",
+  "includes": [
+   "Workflow review",
+   "Lead qualification and routing",
+   "Automated reports and follow-ups",
+   "Chatbot or assistant set-up",
+   "Testing and handover"
+  ]
+ }
+]
+
+
+def seed_services():
+    for i, sv in enumerate(SERVICES_SEED):
+        if not Service.query.filter_by(title=sv["title"]).first():
+            o = Service()
+            fill(o, {**sv, "includes": "\n".join(sv["includes"]), "sort": i})
+            db.session.add(o)
+
+
+def ensure_columns():
+    """Add the new columns to tables that already exist (keeps your current data)."""
+    from sqlalchemy import inspect, text
+    insp = inspect(db.engine)
+    want = {"message": {"reply": "TEXT", "replied_at": "TIMESTAMP"},
+            "subscriber": {"status": "VARCHAR(20) DEFAULT 'Subscriber'", "notes": "TEXT"}}
+    for table, cols in want.items():
+        have = {c["name"] for c in insp.get_columns(table)}
+        for name, ddl in cols.items():
+            if name not in have:
+                db.session.execute(text(f"ALTER TABLE {table} ADD COLUMN {name} {ddl}"))
+    db.session.commit()
+
+
+def bootstrap():
+    """Runs on every start. The two one-time steps are remembered so deleted items stay deleted."""
+    ensure_columns()
+    if not db.session.get(Setting, "_services_seeded"):
+        seed_services()
+        db.session.add(Setting(k="_services_seeded", v="1"))
+    if not db.session.get(Setting, "_socials_seeded"):
+        cur = {s.k: s.v for s in Setting.query.all()}
+        for i, (k, name) in enumerate(OLD_SOCIAL_KEYS):
+            if cur.get(k):
+                db.session.add(Social(name=name, url=cur[k], sort=i))
+        db.session.add(Setting(k="_socials_seeded", v="1"))
+    db.session.commit()
+
+
 with app.app_context():
     db.create_all()
+    bootstrap()
 
 
 @app.cli.command("seed")
@@ -401,12 +787,14 @@ def seed():
     add(Team, name="Patience Mutisya", role="Founder and CEO", sort=0, linkedin="https://www.linkedin.com/in/patience-mutisya-a3063b3b1",
         bio="Patience is a full-stack developer and digital marketer who founded Vivera Growth in Nairobi in 2025 to give growing businesses marketing, branding and web development from one team.\n\nShe leads strategy and technology. She is certified in Digital Marketing (Perfect Learning Hub, 2026) and Software Engineering (Moringa School, 2026).")
     add(Team, name="Rebecca Wambua", role="Co-Founder and Managing Director", sort=1, bio="Rebecca is the Co-Founder and Managing Director of Vivera Growth.")
+    for i, (n, u) in enumerate([("Instagram", "https://www.instagram.com/vivera.growth"),
+                                ("Facebook", "https://www.facebook.com/people/Vivera-Growth/61594429405959/"),
+                                ("LinkedIn", "https://www.linkedin.com/in/vivera-growth-a3aa7b443"),
+                                ("TikTok", "https://www.tiktok.com/@savera.growth")]):
+        add(Social, name=n, url=u, sort=i)
+    seed_services()
     for k, v in {"email": "growthvivera@gmail.com", "phone": "+254 723 142 646", "whatsapp": "254723142646",
-                 "hours": "Mon to Fri, 8:30 AM to 6:00 PM EAT", "location": "Nairobi, Kenya, serving clients remotely",
-                 "instagram": "https://www.instagram.com/vivera.growth",
-                 "facebook": "https://www.facebook.com/people/Vivera-Growth/61594429405959/",
-                 "linkedin": "https://www.linkedin.com/in/vivera-growth-a3aa7b443",
-                 "tiktok": "https://www.tiktok.com/@savera.growth"}.items():
+                 "hours": "Mon to Fri, 8:30 AM to 6:00 PM EAT", "location": "Nairobi, Kenya, serving clients remotely"}.items():
         if not db.session.get(Setting, k):
             db.session.add(Setting(k=k, v=v))
     db.session.commit()
